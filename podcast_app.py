@@ -18,8 +18,11 @@ from pydantic import BaseModel
 from streamlit.errors import StreamlitSecretNotFoundError
 
 # Every model ID can be overridden in Streamlit secrets or environment variables.
-SCRIPT_MODEL = "gemini-3.8-flash"  # setting: SCRIPT_MODEL
-BACKUP_SCRIPT_MODEL = "gemini-3.5-flash-lite"
+SCRIPT_MODEL = "gemini-3.5-flash-lite"  # setting: SCRIPT_MODEL
+BACKUP_SCRIPT_MODEL = "gemini-3.8-flash"
+# 3.8 Flash thinks at "medium" by default, which can run out of time (error 504).
+THINKING_LEVELS = {"gemini-3.8-flash": types.ThinkingLevel.LOW}
+BUSY_CODES = (429, 500, 502, 503)
 TEXT_TIMEOUT_MS = 120_000  # give up on a silent writing request after 2 minutes
 TTS_MODELS = {
     "Most expressive (Flash TTS)": ("TTS_MODEL", "gemini-3.8-flash-tts"),
@@ -162,7 +165,7 @@ class KeyPool:
                     if exc.code in (401, 403) or (exc.code == 400 and "api key" in str(exc).lower()):
                         self.rejected.add(index)
                         key_error = exc
-                    elif exc.code == 429 or exc.code >= 500:
+                    elif exc.code in BUSY_CODES:  # not 504: another key would be just as slow
                         busy_error = exc
                     else:
                         raise
@@ -189,13 +192,16 @@ def check_finished(response) -> None:
 # ---------- Script ----------
 
 def ask_script(pool: KeyPool, prompt: str, schema):
-    """Use the main writing model, or the lighter one if it is unavailable or silent."""
-    models = list(dict.fromkeys([get_setting("SCRIPT_MODEL", SCRIPT_MODEL), BACKUP_SCRIPT_MODEL]))
-    for number, model in enumerate(models, start=1):
-        last = number == len(models)
+    """Try the writing model, then the backup; wait and retry only if both were busy."""
+    main = get_setting("SCRIPT_MODEL", SCRIPT_MODEL)
+    backup = BACKUP_SCRIPT_MODEL if main != BACKUP_SCRIPT_MODEL else SCRIPT_MODEL
+    attempts = [(main, ()), (backup, ()), (main, COOLDOWNS)]
+    first_code = None
+    for number, (model, cooldowns) in enumerate(attempts, start=1):
+        level = THINKING_LEVELS.get(model)
         try:
             response = pool.generate_content(
-                cooldowns=COOLDOWNS if last else (),  # do not wait before the backup
+                cooldowns=cooldowns,
                 model=model,
                 contents=prompt,
                 config=types.GenerateContentConfig(
@@ -203,16 +209,19 @@ def ask_script(pool: KeyPool, prompt: str, schema):
                     response_mime_type="application/json",
                     response_schema=schema,
                     max_output_tokens=16_384,
+                    thinking_config=types.ThinkingConfig(thinking_level=level) if level else None,
                     http_options=types.HttpOptions(timeout=TEXT_TIMEOUT_MS),
                 ),
             )
             break
         except (errors.APIError, httpx2.TransportError) as exc:
-            bad_request = isinstance(exc, errors.APIError) and exc.code not in (404, 429, 500, 502, 503, 504)
-            if last or bad_request:
+            code = getattr(exc, "code", None)  # None means no answer at all
+            logging.warning("%s failed (%s)", model, code or type(exc).__name__)
+            if number == 1 and code in (None, 404, 504, *BUSY_CODES):
+                first_code = code
+                st.toast("The writing model is not answering. Trying the backup…")
+            elif number != 2 or first_code not in BUSY_CODES:
                 raise
-            logging.warning("%s failed (%s), trying the backup", model, type(exc).__name__)
-            st.toast("The main writing model is unavailable. Trying the backup…")
     check_finished(response)
     try:
         return schema.model_validate_json(response.text or "")
@@ -273,7 +282,7 @@ def write_script(pool, level: str, minutes: int, topic: str, progress):
         f"Topic: {topic or 'choose an interesting everyday topic'}"
     )
 
-    progress(0.02, text="Planning the episode…")
+    progress(0.02, text="Planning the episode… this can take a minute or two.")
     outline = ask_script(
         pool,
         f"{brief}\n\nPlan a {minutes}-minute episode: a title and exactly {count} talking "
@@ -447,6 +456,8 @@ def run_safely(action) -> None:
             400: "Check your API keys and that the model supports this request.",
             404: "A model ID was not found. Update it in your secrets.",
             429: "You reached a Gemini limit. Wait, switch the voice model, or continue later.",
+            503: "Gemini is overloaded. Try again in a few minutes.",
+            504: "Gemini ran out of time on its side. Try again in a few minutes.",
         }
         st.error(f"Gemini API error {exc.code}: {exc.message}\n\n{hints.get(exc.code, 'Please try again.')}")
     except httpx2.TransportError:  # time-outs and dropped connections
