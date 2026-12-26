@@ -9,6 +9,7 @@ import time
 import wave
 from typing import Literal
 
+import httpx2
 import lameenc
 import streamlit as st
 from google import genai
@@ -19,6 +20,7 @@ from streamlit.errors import StreamlitSecretNotFoundError
 # Every model ID can be overridden in Streamlit secrets or environment variables.
 SCRIPT_MODEL = "gemini-3.8-flash"  # setting: SCRIPT_MODEL
 BACKUP_SCRIPT_MODEL = "gemini-3.5-flash-lite"
+TEXT_TIMEOUT_MS = 120_000  # give up on a silent writing request after 2 minutes
 TTS_MODELS = {
     "Most expressive (Flash TTS)": ("TTS_MODEL", "gemini-3.8-flash-tts"),
     "Lighter (Flash-Lite TTS)": ("TTS_LITE_MODEL", "gemini-3.8-flash-lite-tts"),
@@ -31,6 +33,7 @@ LENGTHS = [3, 5, 10, 15, 20, 30]
 # new words taught in an episode of each length
 VOCABULARY_SIZE = {3: 3, 5: 5, 10: 7, 15: 9, 20: 10, 30: 12}
 HOSTS = ("Maya", "Ben")
+RECAP_LEADS = ("Next,", "Then there was", "Another one was", "We also heard")
 
 # level: (words per minute, writing guide, speaking style)
 LEVELS = {
@@ -129,11 +132,8 @@ class KeyPool:
                 http_options=types.HttpOptions(
                     api_version="v1beta",
                     timeout=300_000,  # milliseconds; audio takes a while
-                    # 429 is left out on purpose: switching keys beats retrying one key.
-                    retry_options=types.HttpRetryOptions(
-                        attempts=3, initial_delay=2, max_delay=20,
-                        http_status_codes=[408, 500, 502, 503, 504],
-                    ),
+                    # No retry_options: the library would repeat slow requests silently.
+                    # Retries happen in generate_content below, where you can see them.
                 ),
             )
             for key in api_keys
@@ -189,7 +189,7 @@ def check_finished(response) -> None:
 # ---------- Script ----------
 
 def ask_script(pool: KeyPool, prompt: str, schema):
-    """Use the main writing model, or the lighter one if it is unavailable."""
+    """Use the main writing model, or the lighter one if it is unavailable or silent."""
     models = list(dict.fromkeys([get_setting("SCRIPT_MODEL", SCRIPT_MODEL), BACKUP_SCRIPT_MODEL]))
     for number, model in enumerate(models, start=1):
         last = number == len(models)
@@ -203,12 +203,16 @@ def ask_script(pool: KeyPool, prompt: str, schema):
                     response_mime_type="application/json",
                     response_schema=schema,
                     max_output_tokens=16_384,
+                    http_options=types.HttpOptions(timeout=TEXT_TIMEOUT_MS),
                 ),
             )
             break
-        except errors.APIError as exc:
-            if last or exc.code not in (404, 429, 500, 503):
+        except (errors.APIError, httpx2.TransportError) as exc:
+            bad_request = isinstance(exc, errors.APIError) and exc.code not in (404, 429, 500, 502, 503, 504)
+            if last or bad_request:
                 raise
+            logging.warning("%s failed (%s), trying the backup", model, type(exc).__name__)
+            st.toast("The main writing model is unavailable. Trying the backup…")
     check_finished(response)
     try:
         return schema.model_validate_json(response.text or "")
@@ -231,30 +235,33 @@ def missing_words(words: list[Word], turns: list[Turn]) -> list[str]:
     return missing
 
 
-def write_recap(pool, brief: str, title: str, vocabulary: list[Word]) -> list[Turn]:
-    listing = "\n".join(f"- {item.word}: {item.meaning}" for item in vocabulary)
-    turns = ask_script(
-        pool,
-        f"{brief}\nEpisode: {title}\n\nThe conversation has just finished. Write the ending: "
-        "the hosts recap today's words, then say goodbye.\n"
-        f"TODAY'S WORDS:\n{listing}\n"
-        "Start with a natural line such as \"Before we go, let's look at today's words.\" "
-        "Take the words one at a time: say the word exactly as written, give its meaning in "
-        "simple English and one new short example. Share the words between both hosts and "
-        "add <short pause> after each one.",
-        ScriptPart,
-    ).turns
-    said = " ".join(turn.text for turn in turns).lower()
-    skipped = [  # add any word the model left out, so the recap is always complete
-        Turn(
-            speaker="Maya",
-            text=f"One more word: {item.word}. <short pause> {item.meaning.rstrip('.')}. "
-                 f"For example: {item.example}",
-        )
-        for item in vocabulary
-        if item.word.lower() not in said
+def sentence(text: str) -> str:
+    """Start with a capital letter and end with punctuation."""
+    text = text.strip()
+    if not text:
+        return ""
+    text = text[0].upper() + text[1:]
+    return text if text.rstrip("\"'”’").endswith((".", "!", "?")) else f"{text}."
+
+
+def build_recap(vocabulary: list[Word]) -> list[Turn]:
+    """Write the ending here: the words are already known, so no request is needed."""
+    turns = [Turn(speaker="Maya", text="Before we go, let's look at today's words. <short pause>")]
+    for number, item in enumerate(vocabulary):
+        if number == 0:
+            lead = "First, we had"
+        elif number == len(vocabulary) - 1:
+            lead = "And finally,"
+        else:
+            lead = RECAP_LEADS[(number - 1) % len(RECAP_LEADS)]
+        text = f"{lead} {item.word}. <short pause> {sentence(item.meaning)}"
+        if item.example.strip():
+            text += f" For example: {sentence(item.example)}"
+        turns.append(Turn(speaker=HOSTS[(number + 1) % 2], text=f"{text} <short pause>"))
+    return turns + [
+        Turn(speaker="Maya", text="And that's all for today. Thanks for listening!"),
+        Turn(speaker="Ben", text="See you next time. Bye!"),
     ]
-    return turns[:-1] + skipped + turns[-1:]  # keep the goodbye last
 
 
 def write_script(pool, level: str, minutes: int, topic: str, progress):
@@ -323,9 +330,8 @@ def write_script(pool, level: str, minutes: int, topic: str, progress):
             raise PodcastError("Gemini returned an empty script. Please try again.")
         parts.append(turns)
 
-    progress(0.98, text="Writing the vocabulary recap…")
     title = outline.title.strip() or "English Podcast"
-    parts[-1] = parts[-1] + write_recap(pool, brief, title, vocabulary)
+    parts[-1] = parts[-1] + build_recap(vocabulary)
     return title, parts, vocabulary
 
 
@@ -409,7 +415,7 @@ def record_missing(api_keys: list[str], model: str) -> None:
     try:
         with KeyPool(api_keys) as pool:
             for index in range(len(audio), len(parts)):
-                bar.progress(index / len(parts), text=f"Recording part {index + 1} of {len(parts)}…")
+                bar.progress(index / len(parts), text=f"Recording part {index + 1} of {len(parts)}… this can take a few minutes.")
                 audio.append(record_part(pool, model, parts[index], episode["level"], episode["voices"]))
     finally:
         bar.empty()
@@ -443,7 +449,9 @@ def run_safely(action) -> None:
             429: "You reached a Gemini limit. Wait, switch the voice model, or continue later.",
         }
         st.error(f"Gemini API error {exc.code}: {exc.message}\n\n{hints.get(exc.code, 'Please try again.')}")
-    except Exception as exc:  # network and audio errors
+    except httpx2.TransportError:  # time-outs and dropped connections
+        st.error("Gemini did not answer in time, or the connection dropped. Please try again.")
+    except Exception as exc:  # audio and other errors
         logging.exception("Podcast creation failed")
         st.error(f"Something went wrong ({type(exc).__name__}): {exc}")
 
