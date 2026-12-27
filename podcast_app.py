@@ -22,6 +22,7 @@ from google.genai import errors, types
 from pydantic import BaseModel
 from streamlit.errors import StreamlitSecretNotFoundError
 
+
 # Every model ID can be overridden in Streamlit secrets or environment variables.
 SCRIPT_MODEL = "gemini-3.5-flash-lite"  # setting: SCRIPT_MODEL
 BACKUP_SCRIPT_MODEL = "gemini-3.8-flash"
@@ -41,25 +42,44 @@ LENGTHS = [3, 5, 10, 15, 20, 30]  # minimum minutes of audio
 PACE_MARGIN = 1.15  # write extra words, because voices often talk faster than planned
 MAX_CONTINUATIONS = 3  # extra writing requests for a text that is still too short
 MAX_CHUNK_MINUTES = 8  # one voice request can return only about 10 minutes of audio
-# new words taught in an episode of each length
+
+# New words taught in an episode of each length.
 VOCABULARY_SIZE = {3: 3, 5: 5, 10: 7, 15: 9, 20: 10, 30: 12}
 HOSTS = ("Maya", "Ben")
 RECAP_LEADS = ("Next,", "Then there was", "Another one was", "We also heard")
 
-# level: (words per minute, writing guide, speaking style)
+# Level: (words per minute, writing guide, speaking style).
 LEVELS = {
-    "A1": (100, "Very common words only. Very short sentences. Repeat key words often.",
-           "speaking slowly and very clearly"),
-    "A2": (115, "High-frequency words, short simple sentences, useful phrases repeated.",
-           "speaking slowly and clearly"),
-    "B1": (130, "Everyday vocabulary, some common phrasal verbs, mostly clear sentences.",
-           "relaxed and clear, a little slower than usual"),
-    "B2": (145, "Natural vocabulary, idioms and phrasal verbs, varied sentences.",
-           "relaxed, natural conversational pace"),
-    "C1": (160, "Rich idiomatic English with nuance, humour and opinions.",
-           "lively, natural pace"),
-    "C2": (170, "Unrestricted native English: wit, irony, cultural references.",
-           "fast, spontaneous conversation"),
+    "A1": (
+        100,
+        "Very common words only. Very short sentences. Repeat key words often.",
+        "speaking slowly and very clearly",
+    ),
+    "A2": (
+        115,
+        "High-frequency words, short simple sentences, useful phrases repeated.",
+        "speaking slowly and clearly",
+    ),
+    "B1": (
+        130,
+        "Everyday vocabulary, some common phrasal verbs, mostly clear sentences.",
+        "relaxed and clear, a little slower than usual",
+    ),
+    "B2": (
+        145,
+        "Natural vocabulary, idioms and phrasal verbs, varied sentences.",
+        "relaxed, natural conversational pace",
+    ),
+    "C1": (
+        160,
+        "Rich idiomatic English with nuance, humour and opinions.",
+        "lively, natural pace",
+    ),
+    "C2": (
+        170,
+        "Unrestricted native English: wit, irony, cultural references.",
+        "fast, spontaneous conversation",
+    ),
 }
 
 # Topic history lives in its own tab, so your other tabs are never touched.
@@ -68,16 +88,44 @@ HISTORY_HEADER = ["Date", "Title", "Theme", "Talking points", "Words", "Level", 
 SHEETS_SCOPE = ["https://www.googleapis.com/auth/spreadsheets"]
 LOCAL_TIME = timezone(timedelta(hours=7))  # Asia/Jakarta, for the Date column
 TOPIC_AREAS = [
-    "food", "travel", "work", "study", "technology", "nature", "health", "sport", "money",
-    "family", "friendship", "city life", "hobbies", "science", "history", "culture",
-    "the environment", "shopping", "books", "animals", "home", "transport", "holidays",
+    "food",
+    "travel",
+    "work",
+    "study",
+    "technology",
+    "nature",
+    "health",
+    "sport",
+    "money",
+    "family",
+    "friendship",
+    "city life",
+    "hobbies",
+    "science",
+    "history",
+    "culture",
+    "the environment",
+    "shopping",
+    "books",
+    "animals",
+    "home",
+    "transport",
+    "holidays",
 ]
-SMALL_WORDS = {"a", "an", "the", "and", "or", "of", "in", "on", "at", "to", "for", "with",
-               "our", "your", "my", "how", "why", "what"}
+SMALL_WORDS = {
+    "a", "an", "the", "and", "or", "of", "in", "on", "at", "to", "for",
+    "with", "our", "your", "my", "how", "why", "what",
+}
 
 VOICES = {
-    "Sulafat": "warm", "Achird": "friendly", "Aoede": "breezy", "Puck": "upbeat",
-    "Kore": "firm", "Charon": "informative", "Algieba": "smooth", "Zubenelgenubi": "casual",
+    "Sulafat": "warm",
+    "Achird": "friendly",
+    "Aoede": "breezy",
+    "Puck": "upbeat",
+    "Kore": "firm",
+    "Charon": "informative",
+    "Algieba": "smooth",
+    "Zubenelgenubi": "casual",
 }
 
 SYSTEM_PROMPT = """You write English-learning podcasts for passive listening.
@@ -121,6 +169,7 @@ class Outline(BaseModel):
 
 
 # ---------- Settings and API keys ----------
+
 
 def read_setting(name: str):
     try:
@@ -184,10 +233,12 @@ class KeyPool:
                 try:
                     response = self.clients[index].models.generate_content(**request)
                 except errors.APIError as exc:
-                    if exc.code in (401, 403) or (exc.code == 400 and "api key" in str(exc).lower()):
+                    if exc.code in (401, 403) or (
+                        exc.code == 400 and "api key" in str(exc).lower()
+                    ):
                         self.rejected.add(index)
                         key_error = exc
-                    elif exc.code in BUSY_CODES:  # not 504: another key would be just as slow
+                    elif exc.code in BUSY_CODES:
                         busy_error = exc
                     else:
                         raise
@@ -206,12 +257,17 @@ class KeyPool:
 def check_finished(response) -> None:
     candidate = response.candidates[0] if response.candidates else None
     reason = candidate.finish_reason if candidate else None
-    if not candidate or not candidate.content or reason not in (None, types.FinishReason.STOP):
+    if (
+        not candidate
+        or not candidate.content
+        or reason not in (None, types.FinishReason.STOP)
+    ):
         detail = reason.name if reason else "blocked"
         raise PodcastError(f"Gemini did not finish ({detail}). Try again or change the topic.")
 
 
 # ---------- Topic history (Google Sheets) ----------
+
 
 def history_enabled() -> bool:
     return bool(read_setting("SPREADSHEET_ID") or read_setting("gcp_service_account"))
@@ -245,8 +301,10 @@ def history_problem(exc: Exception) -> str:
         isinstance(exc, gspread.exceptions.APIError) and exc.response.status_code == 403
     )
     if denied:  # not shared, shared as Viewer only, or the Sheets API is off
-        return (f"Share the sheet with {email or 'your service account'} as Editor, and turn on "
-                f"the Google Sheets API for that project. Google said: {exc.__cause__ or exc}")
+        return (
+            f"Share the sheet with {email or 'your service account'} as Editor, and turn on "
+            f"the Google Sheets API for that project. Google said: {exc.__cause__ or exc}"
+        )
     if isinstance(exc, gspread.SpreadsheetNotFound):
         return "No sheet was found with that SPREADSHEET_ID."
     if isinstance(exc, auth_errors.RefreshError):
@@ -270,7 +328,8 @@ def read_history() -> list[dict]:
     except Exception as exc:
         logging.warning("Topic history could not be read: %s", type(exc).__name__)
         raise PodcastError(
-            f"Nothing was created, because your topic history could not be read. {history_problem(exc)}"
+            f"Nothing was created, because your topic history could not be read. "
+            f"{history_problem(exc)}"
         ) from None
     return [
         dict(zip(HISTORY_HEADER, row))
@@ -280,17 +339,20 @@ def read_history() -> list[dict]:
 
 
 def save_topic(episode: dict) -> None:
-    """Add one row for this episode. A failure is kept so the page can report it."""
+    """Add one row for this episode."""
     if episode.get("saved") or not history_enabled():
         return
     row = [
         datetime.now(LOCAL_TIME).strftime("%Y-%m-%d %H:%M"),
-        episode["title"], episode["theme"], "; ".join(episode["points"]),
+        episode["title"],
+        episode["theme"],
+        "; ".join(episode["points"]),
         ", ".join(item.word for item in episode["vocabulary"]),
-        episode["level"], episode["minutes"],
+        episode["level"],
+        episode["minutes"],
     ]
     try:
-        open_history().append_row(row, value_input_option="RAW")  # RAW: never run as a formula
+        open_history().append_row(row, value_input_option="RAW")
     except Exception as exc:
         logging.warning("Topic could not be saved: %s", type(exc).__name__)
         episode["save_error"] = history_problem(exc)
@@ -301,7 +363,11 @@ def save_topic(episode: dict) -> None:
 
 def key_words(text: str) -> set[str]:
     words = re.findall(r"[a-z0-9]+", text.lower())
-    return {w[:-1] if len(w) > 3 and w.endswith("s") else w for w in words if w not in SMALL_WORDS}
+    return {
+        word[:-1] if len(word) > 3 and word.endswith("s") else word
+        for word in words
+        if word not in SMALL_WORDS
+    }
 
 
 def same_theme(first: str, second: str) -> bool:
@@ -320,6 +386,25 @@ def is_repeat(outline, history: list[dict]) -> bool:
 
 
 # ---------- Script ----------
+
+
+def grammar_focus_instruction(grammar_focus: str) -> str:
+    """Return grammar instructions only when the user entered a focus."""
+    focus = grammar_focus.strip()
+    if not focus:
+        return ""
+
+    return (
+        "\n\nUSER-SELECTED GRAMMAR FOCUS:\n"
+        f"{focus}\n\n"
+        "Naturally emphasize the grammar points listed above throughout the podcast. "
+        "Use them repeatedly in meaningful contexts and give the listener several clear "
+        "examples through Maya and Ben's conversation. Keep the dialogue natural and "
+        "appropriate for the selected CEFR level. Do not force the structures into every "
+        "sentence. Do not add a separate grammar lesson unless it fits naturally into "
+        "the conversation. Do not emphasize grammar points the user did not specify.\n"
+    )
+
 
 def ask_script(pool: KeyPool, prompt: str, schema):
     """Try the writing model, then the backup; wait and retry only if both were busy."""
@@ -345,7 +430,7 @@ def ask_script(pool: KeyPool, prompt: str, schema):
             )
             break
         except (errors.APIError, httpx2.TransportError) as exc:
-            code = getattr(exc, "code", None)  # None means no answer at all
+            code = getattr(exc, "code", None)
             logging.warning("%s failed (%s)", model, code or type(exc).__name__)
             if number == 1 and code in (None, 404, 504, *BUSY_CODES):
                 first_code = code
@@ -369,11 +454,11 @@ def count_words(turns: list[Turn]) -> int:
 
 
 def missing_words(words: list[Word], turns: list[Turn]) -> list[str]:
-    """Loose check, so that "commuting" still counts for "commute"."""
+    """Loose check, so that 'commuting' still counts for 'commute'."""
     text = " ".join(turn.text for turn in turns).lower()
     missing = []
     for item in words:
-        stems = [t[: max(3, len(t) - 2)] for t in item.word.lower().split()]
+        stems = [token[: max(3, len(token) - 2)] for token in item.word.lower().split()]
         if not all(re.search(rf"\b{re.escape(stem)}", text) for stem in stems):
             missing.append(item.word)
     return missing
@@ -390,7 +475,9 @@ def sentence(text: str) -> str:
 
 def build_recap(vocabulary: list[Word]) -> list[Turn]:
     """Write the ending here: the words are already known, so no request is needed."""
-    turns = [Turn(speaker="Maya", text="Before we go, let's look at today's words. <short pause>")]
+    turns = [
+        Turn(speaker="Maya", text="Before we go, let's look at today's words. <short pause>")
+    ]
     for number, item in enumerate(vocabulary):
         if number == 0:
             lead = "First, we had"
@@ -401,7 +488,9 @@ def build_recap(vocabulary: list[Word]) -> list[Turn]:
         text = f"{lead} {item.word}. <short pause> {sentence(item.meaning)}"
         if item.example.strip():
             text += f" For example: {sentence(item.example)}"
-        turns.append(Turn(speaker=HOSTS[(number + 1) % 2], text=f"{text} <short pause>"))
+        turns.append(
+            Turn(speaker=HOSTS[(number + 1) % 2], text=f"{text} <short pause>")
+        )
     return turns + [
         Turn(speaker="Maya", text="And that's all for today. Thanks for listening!"),
         Turn(speaker="Ben", text="See you next time. Bye!"),
@@ -410,7 +499,7 @@ def build_recap(vocabulary: list[Word]) -> list[Turn]:
 
 def extend(pool, brief: str, history: list[Turn], words: int, missing=()) -> list[Turn]:
     """Ask for the next lines of a conversation that is still too short."""
-    so_far = "\n".join(f"{t.speaker}: {t.text}" for t in history[-30:])
+    so_far = "\n".join(f"{turn.speaker}: {turn.text}" for turn in history[-30:])
     prompt = (
         f"{brief}\n\nTHE CONVERSATION SO FAR ENDS LIKE THIS:\n{so_far}\n\n"
         f"It is too short. Write only the NEXT lines: about {words} more spoken words with "
@@ -420,14 +509,30 @@ def extend(pool, brief: str, history: list[Turn], words: int, missing=()) -> lis
     )
     if missing:
         prompt += f" Use and explain these words: {', '.join(missing)}."
-    return [turn for turn in ask_script(pool, prompt, ScriptPart).turns if turn.text.strip()]
+    return [
+        turn
+        for turn in ask_script(pool, prompt, ScriptPart).turns
+        if turn.text.strip()
+    ]
 
 
-def plan_episode(pool, brief: str, level: str, minutes: int, topic: str, history: list[dict]):
+def plan_episode(
+    pool,
+    brief: str,
+    level: str,
+    minutes: int,
+    topic: str,
+    history: list[dict],
+):
     """Plan an episode that has not been made before, and pick words not yet taught."""
     count = math.ceil(minutes / MINUTES_PER_PART)
     size = VOCABULARY_SIZE[minutes]
-    taught = [w.strip().lower() for e in history for w in e.get("Words", "").split(",") if w.strip()]
+    taught = [
+        word.strip().lower()
+        for entry in history
+        for word in entry.get("Words", "").split(",")
+        if word.strip()
+    ]
     request = (
         f"{brief}\n\nPlan a {minutes}-minute episode: a title, a theme in 2 to 4 plain words, "
         f"and exactly {count} talking point(s) that flow into one another. Also pick exactly "
@@ -437,8 +542,9 @@ def plan_episode(pool, brief: str, level: str, minutes: int, topic: str, history
     )
     if history:
         past = "\n".join(
-            f"- {e.get('Theme', '')}: {e.get('Title', '')} ({e.get('Talking points', '')})"
-            for e in history[-60:]
+            f"- {entry.get('Theme', '')}: {entry.get('Title', '')} "
+            f"({entry.get('Talking points', '')})"
+            for entry in history[-60:]
         )
         request += f"\n\nEPISODES ALREADY MADE:\n{past}\n" + (
             "The listener chose this topic, so take a clearly new angle with new talking points."
@@ -448,7 +554,11 @@ def plan_episode(pool, brief: str, level: str, minutes: int, topic: str, history
     if taught:
         request += f"\nWords already taught, so do not pick them: {', '.join(taught[-150:])}."
 
-    areas = [a for a in TOPIC_AREAS if not any(same_theme(a, e.get("Theme", "")) for e in history)]
+    areas = [
+        area
+        for area in TOPIC_AREAS
+        if not any(same_theme(area, entry.get("Theme", "")) for entry in history)
+    ]
     rejected: list[str] = []
     for _ in range(3):
         prompt = request
@@ -465,7 +575,11 @@ def plan_episode(pool, brief: str, level: str, minutes: int, topic: str, history
             "Gemini kept suggesting topics you already have. Type a topic yourself, or try again."
         )
 
-    unique = {item.word.strip().lower(): item for item in outline.vocabulary if item.word.strip()}
+    unique = {
+        item.word.strip().lower(): item
+        for item in outline.vocabulary
+        if item.word.strip()
+    }
     fresh = [item for word, item in unique.items() if word not in taught]
     vocabulary = (fresh or list(unique.values()))[:size]
     if not vocabulary:
@@ -473,32 +587,54 @@ def plan_episode(pool, brief: str, level: str, minutes: int, topic: str, history
     return outline, vocabulary
 
 
-def write_script(pool, level: str, minutes: int, topic: str, speed: float, history, progress):
+def write_script(
+    pool,
+    level: str,
+    minutes: int,
+    topic: str,
+    speed: float,
+    history,
+    progress,
+    grammar_focus: str = "",
+):
+    """Plan and write all podcast parts, optionally emphasizing selected grammar."""
     guide = LEVELS[level][1]
     count = math.ceil(minutes / MINUTES_PER_PART)
-    brief = f"Listener level: CEFR {level}. {guide}\n"
+
+    # An empty grammar field adds no grammar-specific instructions.
+    brief = (
+        f"Listener level: CEFR {level}. {guide}\n"
+        + grammar_focus_instruction(grammar_focus)
+    )
 
     progress(0.02, text="Planning the episode… this can take a minute or two.")
     outline, vocabulary = plan_episode(
-        pool, brief + f"Topic: {topic or 'choose an interesting everyday topic'}",
-        level, minutes, topic, history,
+        pool,
+        brief + f"Topic: {topic or 'choose an interesting everyday topic'}",
+        level,
+        minutes,
+        topic,
+        history,
     )
     brief += f"Topic: {topic or outline.theme}"
 
     recap = build_recap(vocabulary)
     per_part = math.ceil(minutes * speed * PACE_MARGIN / count)
     parts: list[list[Turn]] = []
+
     for number in range(1, count + 1):
         progress((number - 1) / count, text=f"Writing part {number} of {count}…")
+
         # The last part is shorter to leave room for the recap.
         words = per_part
         if number == count:
             words = max(round(0.4 * per_part), per_part - count_words(recap))
+
         point = outline.points[number - 1] if number <= len(outline.points) else "the same topic"
         new_words = vocabulary[number - 1 :: count]
         teach = "\n".join(f"- {item.word}: {item.meaning}" for item in new_words)
         earlier = [turn for part in parts for turn in part]
-        so_far = "\n".join(f"{t.speaker}: {t.text}" for t in earlier)
+        so_far = "\n".join(f"{turn.speaker}: {turn.text}" for turn in earlier)
         opening = (
             "Open with a short welcome, name the topic and say listeners will learn some words."
             if number == 1
@@ -510,43 +646,66 @@ def write_script(pool, level: str, minutes: int, topic: str, speed: float, histo
             else "Do not wrap up or say goodbye yet."
         )
         prompt = (
-            f"{brief}\nEpisode: {outline.title}\nTalking points: {'; '.join(outline.points)}\n\n"
+            f"{brief}\nEpisode: {outline.title}\n"
+            f"Talking points: {'; '.join(outline.points)}\n\n"
             f"CONVERSATION SO FAR:\n{so_far or '(nothing yet)'}\n\n"
             f"Write part {number} of {count}, about: {point}\n"
             f"NEW WORDS for this part (use each one and explain it when it first appears):\n"
             f"{teach or '(none)'}\n"
             f"Length: about {words} spoken words. {opening} {closing}"
         )
-        turns = [t for t in ask_script(pool, prompt, ScriptPart).turns if t.text.strip()]
+        turns = [
+            turn
+            for turn in ask_script(pool, prompt, ScriptPart).turns
+            if turn.text.strip()
+        ]
         if not turns:
             raise PodcastError("Gemini returned an empty script. Please try again.")
+
         # Writers often stop early, so keep adding lines until the part is long enough.
         for _ in range(MAX_CONTINUATIONS):
             short = words - count_words(turns)
             missing = missing_words(new_words, turns)
             if short <= 0.05 * words and not missing:
                 break
-            progress((number - 1) / count, text=f"Part {number} of {count} is short. Adding lines…")
+            progress(
+                (number - 1) / count,
+                text=f"Part {number} of {count} is short. Adding lines…",
+            )
             turns += extend(pool, brief, earlier + turns, max(short, 60), missing)
+
         parts.append(turns)
 
     title = outline.title.strip() or "English Podcast"
     parts[-1] = parts[-1] + recap
     return {
-        "title": title, "level": level, "minutes": minutes, "brief": brief,
-        "parts": parts, "audio": [], "vocabulary": vocabulary, "recap_turns": len(recap),
-        "theme": outline.theme.strip(), "points": outline.points,
+        "title": title,
+        "level": level,
+        "minutes": minutes,
+        "brief": brief,
+        "parts": parts,
+        "audio": [],
+        "vocabulary": vocabulary,
+        "recap_turns": len(recap),
+        "theme": outline.theme.strip(),
+        "points": outline.points,
+        "grammar_focus": grammar_focus.strip(),
     }
 
 
 # ---------- Audio ----------
+
 
 def to_pcm(data: bytes) -> bytes:
     """Return the raw samples, whether the API sends a WAV file or bare PCM."""
     if not data.startswith(b"RIFF"):
         return data
     with wave.open(io.BytesIO(data)) as audio:
-        if (audio.getframerate(), audio.getnchannels(), audio.getsampwidth()) != (SAMPLE_RATE, 1, 2):
+        if (
+            audio.getframerate(),
+            audio.getnchannels(),
+            audio.getsampwidth(),
+        ) != (SAMPLE_RATE, 1, 2):
             raise PodcastError("The voice model returned an unexpected audio format.")
         return audio.readframes(audio.getnframes())
 
@@ -575,7 +734,9 @@ def record_part(pool, model: str, turns: list[Turn], level: str, voices) -> byte
         config=types.GenerateContentConfig(
             response_modalities=["AUDIO"],
             speech_config=types.SpeechConfig(
-                multi_speaker_voice_config=types.MultiSpeakerVoiceConfig(speaker_voice_configs=speakers)
+                multi_speaker_voice_config=types.MultiSpeakerVoiceConfig(
+                    speaker_voice_configs=speakers
+                )
             ),
         ),
     )
@@ -620,6 +781,7 @@ def transcript(parts: list[list[Turn]]) -> str:
 
 # ---------- App ----------
 
+
 def lengthen(pool, episode: dict, index: int, seconds: float, speed: float) -> list[Turn]:
     """Return part `index` with enough chat in it to last `seconds`."""
     parts = episode["parts"]
@@ -633,6 +795,7 @@ def lengthen(pool, episode: dict, index: int, seconds: float, speed: float) -> l
         short = round(needed - count_words(chat + recap))
         if short <= 0:
             break
+        # episode["brief"] retains the grammar-focus instruction for every continuation.
         chat = chat + extend(pool, episode["brief"], earlier + chat, max(short, 60))
     return chat + recap
 
@@ -652,9 +815,13 @@ def record_missing(api_keys: list[str], model: str) -> None:
                     speed = speaking_speed(parts[:index], audio)
                     share = (minimum - seconds_of(audio)) / (len(parts) - index)
                     parts[index] = lengthen(pool, episode, index, share, speed)
-                bar.progress(index / len(parts), text=f"Recording part {index + 1} of {len(parts)}… this can take a few minutes.")
+                bar.progress(
+                    index / len(parts),
+                    text=f"Recording part {index + 1} of {len(parts)}… this can take a few minutes.",
+                )
                 audio.append(record_part(pool, model, parts[index], level, voices))
                 save_topic(episode)  # once there is something to listen to
+
             for _ in range(2):  # still short: add chat and record the last part again
                 short = minimum - seconds_of(audio)
                 if short <= 0:
@@ -672,14 +839,31 @@ def record_missing(api_keys: list[str], model: str) -> None:
     st.session_state.setdefault("speeds", {})[level] = speaking_speed(parts, audio)
 
 
-def create_episode(api_keys, tts_model, level, minutes, topic, voices) -> None:
+def create_episode(
+    api_keys,
+    tts_model,
+    level,
+    minutes,
+    topic,
+    voices,
+    grammar_focus: str = "",
+) -> None:
     # Use the speed measured in an earlier episode, if there is one.
     speed = st.session_state.get("speeds", {}).get(level, LEVELS[level][0])
     bar = st.progress(0.0, text="Starting…")
     try:
         history = read_history()  # first, so a Sheets problem costs no Gemini requests
         with KeyPool(api_keys) as pool:
-            episode = write_script(pool, level, minutes, topic.strip(), speed, history, bar.progress)
+            episode = write_script(
+                pool,
+                level,
+                minutes,
+                topic.strip(),
+                speed,
+                history,
+                bar.progress,
+                grammar_focus=grammar_focus,
+            )
     finally:
         bar.empty()
     st.session_state.episode = {**episode, "voices": voices}
@@ -699,10 +883,13 @@ def run_safely(action) -> None:
             503: "Gemini is overloaded. Try again in a few minutes.",
             504: "Gemini ran out of time on its side. Try again in a few minutes.",
         }
-        st.error(f"Gemini API error {exc.code}: {exc.message}\n\n{hints.get(exc.code, 'Please try again.')}")
-    except httpx2.TransportError:  # time-outs and dropped connections
+        st.error(
+            f"Gemini API error {exc.code}: {exc.message}\n\n"
+            f"{hints.get(exc.code, 'Please try again.')}"
+        )
+    except httpx2.TransportError:
         st.error("Gemini did not answer in time, or the connection dropped. Please try again.")
-    except Exception as exc:  # audio and other errors
+    except Exception as exc:
         logging.exception("Podcast creation failed")
         st.error(f"Something went wrong ({type(exc).__name__}): {exc}")
 
@@ -715,46 +902,66 @@ def show_episode() -> None:
     episode = st.session_state.get("episode")
     if not episode:
         return
+
     parts, audio = episode["parts"], episode["audio"]
     name = re.sub(r"[^A-Za-z0-9]+", "_", episode["title"]).strip("_")[:60] or "podcast"
     name = f"{name}_{episode['level']}"
 
     st.header(episode["title"])
+    if episode.get("grammar_focus"):
+        st.caption(f"Grammar focus: {episode['grammar_focus']}")
+
     if len(audio) < len(parts):
         st.warning(f"Audio is ready for {len(audio)} of {len(parts)} parts. Your script is saved.")
         st.button("Continue the audio", type="primary", on_click=ask_to_resume)
+
     if len(audio) == len(parts) and seconds_of(audio) < episode["minutes"] * 60:
         st.warning(f"This audio is still shorter than {episode['minutes']} minutes.")
         st.button("Make it longer", type="primary", on_click=ask_to_resume)
+
     if audio:
         size = sum(len(chunk) for chunk in audio)
         if episode.get("mp3_size") != size:
             episode["mp3"], episode["mp3_size"] = to_mp3(audio), size
         seconds = int(seconds_of(audio))
-        st.caption(f"Level {episode['level']}  •  {seconds // 60}:{seconds % 60:02} of audio")
+        st.caption(
+            f"Level {episode['level']}  •  {seconds // 60}:{seconds % 60:02} of audio"
+        )
         st.audio(episode["mp3"], format="audio/mpeg")
         st.download_button(
-            "⬇️ Download MP3", episode["mp3"], f"{name}.mp3", "audio/mpeg",
-            type="primary", on_click="ignore",
+            "⬇️ Download MP3",
+            episode["mp3"],
+            f"{name}.mp3",
+            "audio/mpeg",
+            type="primary",
+            on_click="ignore",
         )
+
     if audio and history_enabled():
         if episode.get("saved"):
             st.caption(f"Topic saved to your sheet: {episode['theme']}")
         else:
             st.warning(f"The topic was not saved. {episode.get('save_error', '')}")
             st.button("Save topic to sheet", on_click=save_topic, args=(episode,))
+
     st.subheader("Today's words")
     for item in episode["vocabulary"]:
         st.markdown(f"**{item.word}**: {item.meaning}")
         st.caption(item.example)
+
     text = transcript(parts)
     word_list = "\n".join(
-        f"{item.word}: {item.meaning}\n  Example: {item.example}" for item in episode["vocabulary"]
+        f"{item.word}: {item.meaning}\n  Example: {item.example}"
+        for item in episode["vocabulary"]
     )
     st.download_button(
-        "⬇️ Download transcript and words", f"{text}\n\nVOCABULARY\n\n{word_list}\n",
-        f"{name}.txt", "text/plain", on_click="ignore",
+        "⬇️ Download transcript and words",
+        f"{text}\n\nVOCABULARY\n\n{word_list}\n",
+        f"{name}.txt",
+        "text/plain",
+        on_click="ignore",
     )
+
     with st.expander("Read the transcript"):
         for line in text.split("\n\n"):
             st.text(line)
@@ -763,6 +970,7 @@ def show_episode() -> None:
 def main() -> None:
     st.set_page_config(page_title="English Podcast Maker", page_icon="🎧")
     st.title("🎧 English Podcast Maker")
+
     api_keys = get_api_keys()
     st.caption(f"API keys loaded: {len(api_keys)}")
     st.caption(
@@ -779,7 +987,28 @@ def main() -> None:
     with st.form("podcast_form"):
         level = st.selectbox("English level", list(LEVELS), index=2)
         minutes = st.select_slider("Minimum length (minutes)", LENGTHS, value=10)
-        topic = st.text_input("Topic (optional)", max_chars=300, placeholder="e.g. life at a night market")
+        topic = st.text_input(
+            "Topic (optional)",
+            max_chars=300,
+            placeholder="e.g. life at a night market",
+        )
+
+        # Optional free-text field: users can enter one or several grammar points.
+        # Leaving it empty means the podcast receives no extra grammar-focus instruction.
+        grammar_focus = st.text_area(
+            "Grammar to emphasize (optional)",
+            max_chars=500,
+            placeholder=(
+                "e.g. Present perfect, past simple vs. present perfect, "
+                "second conditional, relative clauses..."
+            ),
+            help=(
+                "Write the grammar points you want Maya and Ben to use naturally. "
+                "Leave this blank for a normal podcast with no specific grammar focus."
+            ),
+            height=100,
+        )
+
         label = lambda voice: f"{voice} ({VOICES[voice]})"
         first = st.selectbox("Maya's voice", list(VOICES), index=0, format_func=label)
         second = st.selectbox("Ben's voice", list(VOICES), index=1, format_func=label)
@@ -796,9 +1025,22 @@ def main() -> None:
             st.warning("Choose two different voices.")
         elif submitted:
             st.session_state.pop("episode", None)
-            run_safely(lambda: create_episode(api_keys, tts_model, level, minutes, topic, (first, second)))
+            run_safely(
+                lambda: create_episode(
+                    api_keys,
+                    tts_model,
+                    level,
+                    minutes,
+                    topic,
+                    (first, second),
+                    grammar_focus=grammar_focus,
+                )
+            )
         else:
+            # Resume the already-created episode; its original grammar instructions
+            # remain stored in episode["brief"] and are reused for any extra dialogue.
             run_safely(lambda: record_missing(api_keys, tts_model))
+
     show_episode()
 
 
