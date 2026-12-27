@@ -10,7 +10,7 @@ import re
 import time
 import wave
 from datetime import datetime, timedelta, timezone
-from typing import Literal
+from typing import Literal, Optional
 
 import gspread
 import httpx2
@@ -19,7 +19,7 @@ import streamlit as st
 from google import genai
 from google.auth import exceptions as auth_errors
 from google.genai import errors, types
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from streamlit.errors import StreamlitSecretNotFoundError
 
 
@@ -166,6 +166,27 @@ class Outline(BaseModel):
     theme: str
     points: list[str]
     vocabulary: list[Word]
+
+
+class ScriptParts(BaseModel):
+    """A complete revised script, preserving the original audio-part boundaries."""
+
+    parts: list[ScriptPart]
+
+
+class GrammarCheck(BaseModel):
+    """Evidence returned by the grammar reviewer for one requested structure."""
+
+    grammar_point: str
+    valid_examples: list[str] = Field(default_factory=list)
+    pattern_examples: dict[str, list[str]] = Field(default_factory=dict)
+    issues: list[str] = Field(default_factory=list)
+
+
+class GrammarAudit(BaseModel):
+    passed: bool
+    summary: str
+    checks: list[GrammarCheck]
 
 
 # ---------- Settings and API keys ----------
@@ -388,25 +409,102 @@ def is_repeat(outline, history: list[dict]) -> bool:
 # ---------- Script ----------
 
 
+CONDITIONAL_PATTERNS = {
+    "Zero conditional": (),
+    "First conditional": (),
+    "Second conditional": (),
+    "Third conditional": (),
+    "Mixed conditionals": (
+        "past condition -> present result",
+        "present condition -> past result",
+    ),
+}
+
+CONDITIONAL_FORMS = {
+    "Zero conditional": "if/when + present simple -> present simple (general truth or regular result)",
+    "First conditional": "if + present simple -> will/can/may + base verb (real future possibility)",
+    "Second conditional": "if + past simple/were -> would/could/might + base verb (imaginary or unlikely present/future)",
+    "Third conditional": "if + past perfect -> would/could/might have + past participle (unreal past)",
+    "Mixed conditionals": (
+        "past condition -> present result: if + past perfect -> would/could/might + base verb; "
+        "present/unreal condition -> past result: if + past simple/were -> would/could/might have + past participle"
+    ),
+}
+
+
+def selected_conditional_types(grammar_focus: str) -> list[dict]:
+    """Identify conditional types explicitly requested in the free-text focus."""
+    focus = grammar_focus.lower().replace("–", "-").replace("—", "-")
+    if not re.search(r"\bconditionals?\b", focus):
+        return []
+
+    aliases = {
+        "Zero conditional": r"\bzero(?:[-\s]+conditionals?)?\b",
+        "First conditional": r"\bfirst(?:[-\s]+conditionals?)?\b",
+        "Second conditional": r"\bsecond(?:[-\s]+conditionals?)?\b",
+        "Third conditional": r"\bthird(?:[-\s]+conditionals?)?\b",
+        "Mixed conditionals": r"\bmixed(?:[-\s]+conditionals?)?\b",
+    }
+    selected = [name for name, pattern in aliases.items() if re.search(pattern, focus)]
+    # If the user simply writes "conditionals" or "all conditionals", assume all five.
+    if not selected:
+        selected = list(CONDITIONAL_PATTERNS)
+
+    requirements = []
+    for name in CONDITIONAL_PATTERNS:
+        if name not in selected:
+            continue
+        patterns = list(CONDITIONAL_PATTERNS[name])
+        requirements.append(
+            {
+                "name": name,
+                "form": CONDITIONAL_FORMS[name],
+                "minimum_examples": 4 if name == "Mixed conditionals" else 3,
+                "patterns": patterns,
+                "minimum_per_pattern": 2 if patterns else 0,
+            }
+        )
+    return requirements
+
+
 def grammar_focus_instruction(grammar_focus: str) -> str:
-    """Return grammar instructions only when the user entered a focus."""
+    """Turn the user's grammar focus into explicit, repeatable writing requirements."""
     focus = grammar_focus.strip()
     if not focus:
         return ""
 
-    return (
-        "\n\nUSER-SELECTED GRAMMAR FOCUS:\n"
+    instruction = (
+        "\n\nUSER-SELECTED GRAMMAR FOCUS (MANDATORY):\n"
         f"{focus}\n\n"
-        "Naturally emphasize the grammar points listed above throughout the podcast. "
-        "Use them repeatedly in meaningful contexts and give the listener several clear "
-        "examples through Maya and Ben's conversation. Keep the dialogue natural and "
-        "appropriate for the selected CEFR level. Do not force the structures into every "
-        "sentence. Do not add a separate grammar lesson unless it fits naturally into "
-        "the conversation. Do not emphasize grammar points the user did not specify.\n"
+        "Every grammar point the user selected must appear clearly in the spoken dialogue. "
+        "Use at least three distinct, natural examples of each selected point, spread across "
+        "the episode. Keep the dialogue natural and appropriate for the selected CEFR level. "
+        "Do not force the structures into every sentence. Do not add a separate grammar lesson "
+        "unless it fits naturally into the conversation, and do not emphasize grammar points "
+        "the user did not specify.\n"
     )
 
+    requirements = selected_conditional_types(focus)
+    if requirements:
+        instruction += (
+            "\nCONDITIONAL COVERAGE RULES — THESE ARE HARD REQUIREMENTS:\n"
+            "Use each requested conditional type in at least the number of distinct, correct "
+            "sentences specified below. Make the meaning of each sentence clear from context. "
+            "Do not count a sentence if its form is incorrect.\n"
+        )
+        for item in requirements:
+            instruction += f"- {item['name']}: at least {item['minimum_examples']} distinct correct examples.\n"
+            instruction += f"  Form: {item['form']}.\n"
+            if item["name"] == "Mixed conditionals":
+                instruction += (
+                    "  Include BOTH patterns at least twice each. Keep the time relationship clear; "
+                    "do not confuse these with ordinary second- or third-conditionals.\n"
+                )
+        instruction += "Spread these examples across the conversation rather than placing them all in one turn.\n"
+    return instruction
 
-def ask_script(pool: KeyPool, prompt: str, schema):
+
+def ask_script(pool: KeyPool, prompt: str, schema, system_instruction: str = SYSTEM_PROMPT):
     """Try the writing model, then the backup; wait and retry only if both were busy."""
     main = get_setting("SCRIPT_MODEL", SCRIPT_MODEL)
     backup = BACKUP_SCRIPT_MODEL if main != BACKUP_SCRIPT_MODEL else SCRIPT_MODEL
@@ -420,7 +518,7 @@ def ask_script(pool: KeyPool, prompt: str, schema):
                 model=model,
                 contents=prompt,
                 config=types.GenerateContentConfig(
-                    system_instruction=SYSTEM_PROMPT,
+                    system_instruction=system_instruction,
                     response_mime_type="application/json",
                     response_schema=schema,
                     max_output_tokens=16_384,
@@ -676,6 +774,11 @@ def write_script(
 
         parts.append(turns)
 
+    # Conditional grammar is checked across the complete dialogue, before any audio is made.
+    parts, grammar_audit = validate_and_revise_conditionals(
+        pool, parts, grammar_focus, level, progress
+    )
+
     title = outline.title.strip() or "English Podcast"
     parts[-1] = parts[-1] + recap
     return {
@@ -690,6 +793,7 @@ def write_script(
         "theme": outline.theme.strip(),
         "points": outline.points,
         "grammar_focus": grammar_focus.strip(),
+        "grammar_audit": grammar_audit.model_dump() if grammar_audit else None,
     }
 
 
@@ -777,6 +881,167 @@ def transcript(parts: list[list[Turn]]) -> str:
         for turn in part:
             lines.append(f"{turn.speaker}: {spoken_text(turn.text)}")
     return "\n\n".join(lines)
+
+
+def normalize_example(text: str) -> str:
+    """Normalize punctuation and spacing so quoted evidence can be checked in-script."""
+    return " ".join(re.findall(r"[a-z0-9]+", text.lower()))
+
+
+def grammar_audit_prompt(parts: list[list[Turn]], requirements: list[dict]) -> str:
+    script = "\n\n".join(
+        f"PART {index}:\n" + "\n".join(
+            f"{turn.speaker}: {spoken_text(turn.text)}" for turn in part
+        )
+        for index, part in enumerate(parts, start=1)
+    )
+    return (
+        "Strictly audit the following English-learning podcast transcript. Do not rewrite it. "
+        "Count only complete, natural, grammatically correct conditional sentences that appear "
+        "verbatim in the transcript. Do not infer missing words or count an incorrect sentence.\n\n"
+        "Requirements (JSON):\n"
+        f"{json.dumps(requirements, ensure_ascii=False, indent=2)}\n\n"
+        "For each requested grammar point, return exactly one check using the exact grammar_point name. "
+        "For Zero, First, Second, and Third conditional, copy at least three distinct correct examples "
+        "verbatim into valid_examples. For Mixed conditionals, copy at least four distinct correct "
+        "examples into valid_examples AND put at least two verbatim examples under each exact key "
+        "'past condition -> present result' and 'present condition -> past result' in pattern_examples. "
+        "Do not count ordinary second conditional as a mixed conditional, or ordinary third conditional "
+        "as a mixed conditional. A mixed example must clearly connect different time frames.\n\n"
+        "Use issues to explain incorrect or misleading examples and any missing requirements. Set passed "
+        "to true only when EVERY requested type meets the required count, every mixed pattern is covered, "
+        "all quoted examples are correct and actually appear in the transcript, and no requested type is "
+        "missing. If it fails, set passed to false. Examples must be copied exactly apart from punctuation "
+        "or capitalization.\n\n"
+        f"TRANSCRIPT:\n{script}"
+    )
+
+
+def grammar_audit_problems(audit: GrammarAudit, requirements: list[dict], parts: list[list[Turn]]) -> list[str]:
+    """Apply deterministic checks to the reviewer's evidence as well as its pass/fail result."""
+    full_text = normalize_example(transcript(parts))
+    checks = {normalize_example(item.grammar_point): item for item in audit.checks}
+    problems: list[str] = []
+
+    for requirement in requirements:
+        name = requirement["name"]
+        check = checks.get(normalize_example(name))
+        if check is None:
+            problems.append(f"{name}: the reviewer returned no check.")
+            continue
+
+        if check.issues:
+            problems.append(f"{name}: " + "; ".join(check.issues[:3]))
+
+        valid = []
+        for example in check.valid_examples:
+            normalized = normalize_example(example)
+            if normalized and normalized in full_text:
+                valid.append(normalized)
+        valid = list(dict.fromkeys(valid))
+        minimum = requirement["minimum_examples"]
+        if len(valid) < minimum:
+            problems.append(
+                f"{name}: only {len(valid)} distinct, verifiable correct examples; {minimum} required."
+            )
+
+        for pattern in requirement["patterns"]:
+            pattern_examples = []
+            for label, examples in check.pattern_examples.items():
+                if normalize_example(label) == normalize_example(pattern):
+                    pattern_examples = [
+                        normalize_example(example)
+                        for example in examples
+                        if normalize_example(example) in full_text
+                    ]
+                    break
+            pattern_examples = list(dict.fromkeys(item for item in pattern_examples if item))
+            if len(pattern_examples) < requirement["minimum_per_pattern"]:
+                problems.append(
+                    f"{name}: pattern '{pattern}' has {len(pattern_examples)} distinct, verifiable "
+                    f"examples; {requirement['minimum_per_pattern']} required."
+                )
+
+    if not audit.passed and not problems:
+        problems.append(audit.summary or "The reviewer did not approve the grammar coverage.")
+    return problems
+
+
+def validate_and_revise_conditionals(
+    pool: KeyPool,
+    parts: list[list[Turn]],
+    grammar_focus: str,
+    level: str,
+    progress,
+) -> tuple[list[list[Turn]], Optional[GrammarAudit]]:
+    """Audit requested conditionals and revise the full script until coverage is verified."""
+    requirements = selected_conditional_types(grammar_focus)
+    if not requirements:
+        return parts, None
+
+    reviewer_system = (
+        "You are a strict English grammar examiner. Audit only the conditional structures requested. "
+        "Be conservative: an example must be complete, natural, correct, and clearly fit the named type. "
+        "Return only the structured audit requested by the schema."
+    )
+    audit = ask_script(
+        pool,
+        grammar_audit_prompt(parts, requirements),
+        GrammarAudit,
+        system_instruction=reviewer_system,
+    )
+    problems = grammar_audit_problems(audit, requirements, parts)
+
+    # One targeted full-script repair followed by a second check is usually enough;
+    # allow a second repair for a stubborn omission or malformed conditional.
+    for attempt in range(2):
+        if not problems:
+            return parts, audit
+
+        progress(
+            0.96 + attempt * 0.015,
+            text=f"Fixing conditional grammar coverage (revision {attempt + 1} of 2)…",
+        )
+        current_script = "\n\n".join(
+            f"PART {index}:\n" + "\n".join(
+                f"{turn.speaker}: {spoken_text(turn.text)}" for turn in part
+            )
+            for index, part in enumerate(parts, start=1)
+        )
+        revision_prompt = (
+            "Revise this complete podcast script to fix the grammar-audit problems below. "
+            "Return the FULL script in the same number and order of parts, using the same speakers. "
+            f"Preserve the topic, CEFR {level} accessibility, conversational style, useful vocabulary explanations, "
+            "and approximate length. Replace malformed conditional sentences rather than leaving them in. "
+            "Add enough natural examples to meet every requirement. Keep the dialogue listenable; do not "
+            "turn it into a grammar lecture. Do not add headings or stage directions.\n\n"
+            f"REQUIRED CONDITIONAL COVERAGE:\n{json.dumps(requirements, ensure_ascii=False, indent=2)}\n\n"
+            f"AUDIT PROBLEMS TO FIX:\n{json.dumps(problems, ensure_ascii=False, indent=2)}\n\n"
+            f"CURRENT SCRIPT:\n{current_script}"
+        )
+        revised = ask_script(pool, revision_prompt, ScriptParts)
+        if len(revised.parts) != len(parts) or any(not part.turns for part in revised.parts):
+            problems = [
+                "The revision did not preserve the original number of non-empty audio parts."
+            ]
+            continue
+
+        parts = [part.turns for part in revised.parts]
+        audit = ask_script(
+            pool,
+            grammar_audit_prompt(parts, requirements),
+            GrammarAudit,
+            system_instruction=reviewer_system,
+        )
+        problems = grammar_audit_problems(audit, requirements, parts)
+
+    if problems:
+        details = "\n".join(f"- {problem}" for problem in problems[:6])
+        raise PodcastError(
+            "The script could not pass the conditional-grammar check, so audio was not generated. "
+            "Please try creating the episode again.\n\n" + details
+        )
+    return parts, audit
 
 
 # ---------- App ----------
@@ -910,6 +1175,23 @@ def show_episode() -> None:
     st.header(episode["title"])
     if episode.get("grammar_focus"):
         st.caption(f"Grammar focus: {episode['grammar_focus']}")
+
+    grammar_audit = episode.get("grammar_audit")
+    if grammar_audit:
+        checks = grammar_audit.get("checks", [])
+        st.success("Conditional grammar coverage checked successfully.")
+        with st.expander("View grammar coverage report"):
+            for check in checks:
+                st.markdown(f"**{check.get('grammar_point', 'Grammar point')}**")
+                examples = check.get("valid_examples", [])
+                if examples:
+                    st.caption(f"Verified examples: {len(examples)}")
+                    for example in examples:
+                        st.markdown(f"- {example}")
+                for pattern, pattern_examples in check.get("pattern_examples", {}).items():
+                    st.caption(f"{pattern}: {len(pattern_examples)} examples")
+                    for example in pattern_examples:
+                        st.markdown(f"- {example}")
 
     if len(audio) < len(parts):
         st.warning(f"Audio is ready for {len(audio)} of {len(parts)} parts. Your script is saved.")
