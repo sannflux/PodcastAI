@@ -25,9 +25,9 @@ from streamlit.errors import StreamlitSecretNotFoundError
 
 # Every model ID can be overridden in Streamlit secrets or environment variables.
 SCRIPT_MODEL = "gemini-3.5-flash-lite"  # setting: SCRIPT_MODEL
-BACKUP_SCRIPT_MODEL = "gemini-3.8-flash"
-# 3.8 Flash thinks at "medium" by default, which can run out of time (error 504).
-THINKING_LEVELS = {"gemini-3.8-flash": types.ThinkingLevel.LOW}
+BACKUP_SCRIPT_MODEL = "gemini-3.5-flash"
+# 3.5 Flash thinks at "medium" by default, which is slower and can time out.
+THINKING_LEVELS = {"gemini-3.5-flash": types.ThinkingLevel.LOW}
 BUSY_CODES = (429, 500, 502, 503)
 TEXT_TIMEOUT_MS = 120_000  # give up on a silent writing request after 2 minutes
 TTS_MODELS = {
@@ -43,10 +43,11 @@ PACE_MARGIN = 1.15  # write extra words, because voices often talk faster than p
 MAX_CONTINUATIONS = 3  # extra writing requests for a text that is still too short
 MAX_CHUNK_MINUTES = 8  # one voice request can return only about 10 minutes of audio
 
-# Grammar focus: checked and revised by the stronger model (setting: GRAMMAR_MODEL).
-GRAMMAR_MODEL = BACKUP_SCRIPT_MODEL
+# Grammar focus uses the fast writing model; set GRAMMAR_MODEL to choose another.
 MAX_GRAMMAR_POINTS = 12
-GRAMMAR_ROUNDS = 2  # rounds of corrections before the result is reported as it is
+GRAMMAR_ROUNDS = 1  # rounds of corrections before the result is reported as it is
+GRAMMAR_TIMEOUT_MS = 60_000  # the check is extra, so it gives up sooner than the writing
+GRAMMAR_TIME_LIMIT = 90  # seconds; after this, no more corrections are started
 GRAMMAR_RULES = """Judge grammar by form and time meaning together. A condition about a
 finished past event needs the past perfect: "If I forgot my bags yesterday, I would have..."
 is wrong. A past condition with a past result is a third conditional, not a mixed one.
@@ -446,11 +447,14 @@ def grammar_focus_instruction(points: list[str], need: int) -> str:
     )
 
 
-def ask_script(pool: KeyPool, prompt: str, schema, system=SYSTEM_PROMPT, preferred=None):
+def ask_script(pool: KeyPool, prompt: str, schema, system=SYSTEM_PROMPT, preferred=None, quick=False):
     """Try the writing model, then the backup; wait and retry only if both were busy."""
     main = preferred or get_setting("SCRIPT_MODEL", SCRIPT_MODEL)
     backup = BACKUP_SCRIPT_MODEL if main != BACKUP_SCRIPT_MODEL else SCRIPT_MODEL
-    attempts = [(main, ()), (backup, ()), (main, COOLDOWNS)]
+    attempts = [(main, ()), (backup, ())]
+    if not quick:
+        attempts.append((main, COOLDOWNS))
+    switch = (404, *BUSY_CODES) if quick else (None, 404, 504, *BUSY_CODES)
     first_code = None
     for number, (model, cooldowns) in enumerate(attempts, start=1):
         level = THINKING_LEVELS.get(model)
@@ -465,17 +469,19 @@ def ask_script(pool: KeyPool, prompt: str, schema, system=SYSTEM_PROMPT, preferr
                     response_schema=schema,
                     max_output_tokens=16_384,
                     thinking_config=types.ThinkingConfig(thinking_level=level) if level else None,
-                    http_options=types.HttpOptions(timeout=TEXT_TIMEOUT_MS),
+                    http_options=types.HttpOptions(
+                        timeout=GRAMMAR_TIMEOUT_MS if quick else TEXT_TIMEOUT_MS
+                    ),
                 ),
             )
             break
         except (errors.APIError, httpx2.TransportError) as exc:
             code = getattr(exc, "code", None)
             logging.warning("%s failed (%s)", model, code or type(exc).__name__)
-            if number == 1 and code in (None, 404, 504, *BUSY_CODES):
+            if number == 1 and code in switch:
                 first_code = code
                 st.toast("The writing model is not answering. Trying the backup…")
-            elif number != 2 or first_code not in BUSY_CODES:
+            elif number != 2 or quick or first_code not in BUSY_CODES:
                 raise
     check_finished(response)
     try:
@@ -557,8 +563,8 @@ def extend(pool, brief: str, history: list[Turn], words: int, missing=()) -> lis
 
 
 def ask_grammar(pool, prompt: str, schema, system=CHECKER_PROMPT):
-    model = get_setting("GRAMMAR_MODEL", GRAMMAR_MODEL)
-    return ask_script(pool, prompt, schema, system=system, preferred=model)
+    model = get_setting("GRAMMAR_MODEL", get_setting("SCRIPT_MODEL", SCRIPT_MODEL))
+    return ask_script(pool, prompt, schema, system=system, preferred=model, quick=True)
 
 
 def plan_grammar(pool, grammar_focus: str) -> list[str]:
@@ -572,11 +578,16 @@ def plan_grammar(pool, grammar_focus: str) -> list[str]:
         "mixed. List mixed conditionals as two items: past condition with present result, "
         "and present condition with past result. Add nothing the learner did not ask for."
     )
-    points = ask_grammar(pool, prompt, GrammarChecklist).points
-    points = list(dict.fromkeys(point.strip() for point in points if point.strip()))
-    if not points:
-        raise PodcastError("Gemini could not read the grammar focus. Please reword it.")
-    return points[:MAX_GRAMMAR_POINTS]
+    try:
+        points = ask_grammar(pool, prompt, GrammarChecklist).points
+    except (PodcastError, errors.APIError, httpx2.TransportError) as exc:
+        logging.warning("Grammar checklist failed: %s", type(exc).__name__)
+        points = []
+    # Without an answer, use what was typed, split at commas and new lines.
+    points = [point.strip() for point in points if point.strip()] or [
+        point.strip() for point in re.split(r"[,;\n]+", grammar_focus) if point.strip()
+    ]
+    return list(dict.fromkeys(points))[:MAX_GRAMMAR_POINTS]
 
 
 def plain(text: str) -> str:
@@ -631,12 +642,14 @@ def revise_grammar(pool, points, turns, wrong, short, vocabulary, brief) -> None
 
 
 def enforce_grammar(
-    pool, points, turns, need, vocabulary, brief, rounds=GRAMMAR_ROUNDS
+    pool, points, turns, need, vocabulary, brief, note=lambda text: None
 ) -> dict:
     """Check, revise, and check again. A failure here never throws the script away."""
     report = {"points": points, "need": need, "found": None, "wrong": []}
+    deadline = time.monotonic() + GRAMMAR_TIME_LIMIT
     try:
-        for number in range(rounds + 1):
+        for number in range(GRAMMAR_ROUNDS + 1):
+            note("Checking the grammar…")
             uses = review_grammar(pool, points, turns)
             wrong = [use for use in uses if not use.correct]
             bad = {plain(use.quote) for use in wrong}
@@ -651,8 +664,10 @@ def enforce_grammar(
                 for point, quotes in enumerate(found, start=1)
                 if len(quotes) < need
             ]
-            if number == rounds or not (wrong or short):
+            late = time.monotonic() > deadline
+            if number == GRAMMAR_ROUNDS or late or not (wrong or short):
                 break
+            note("Fixing the grammar…")
             revise_grammar(pool, points, turns, wrong, short, vocabulary, brief)
     except (PodcastError, errors.APIError, httpx2.TransportError) as exc:
         logging.warning("Grammar check failed: %s", type(exc).__name__)
@@ -747,7 +762,9 @@ def write_script(
 
     progress(0.02, text="Planning the episode… this can take a minute or two.")
     # An empty grammar field adds no grammar-specific instructions or requests.
+    started = time.monotonic()
     points = plan_grammar(pool, grammar_focus)
+    grammar_seconds = time.monotonic() - started
     need = 2 if minutes < 10 else 3  # correct sentences wanted for each item
     brief = (
         f"Listener level: CEFR {level}. {guide}\n"
@@ -828,9 +845,13 @@ def write_script(
 
     report = None
     if points:  # before the recap is added, and before any audio is recorded
-        progress(0.97, text="Checking the grammar…")
         chat = [turn for part in parts for turn in part]
-        report = enforce_grammar(pool, points, chat, need, vocabulary, brief)
+        before_check = time.monotonic()
+        report = enforce_grammar(
+            pool, points, chat, need, vocabulary, brief,
+            note=lambda text: progress(0.97, text=text),
+        )
+        grammar_seconds += time.monotonic() - before_check
 
     title = outline.title.strip() or "English Podcast"
     parts[-1] = parts[-1] + recap
@@ -847,6 +868,10 @@ def write_script(
         "points": outline.points,
         "grammar_focus": grammar_focus.strip(),
         "grammar": report,
+        "timings": {
+            "script": time.monotonic() - started - grammar_seconds,
+            "grammar": grammar_seconds,
+        },
     }
 
 
@@ -956,7 +981,8 @@ def lengthen(pool, episode: dict, index: int, seconds: float, speed: float) -> l
         # episode["brief"] retains the grammar-focus instruction for every continuation.
         chat = chat + extend(pool, episode["brief"], earlier + chat, max(short, 60))
     report = episode.get("grammar")
-    if report and chat[before:]:  # only correct mistakes; the targets were set earlier
+    # Only correct mistakes here; skip it if the grammar service already failed.
+    if report and not report.get("error") and chat[before:]:
         extra = enforce_grammar(
             pool,
             report["points"],
@@ -964,7 +990,6 @@ def lengthen(pool, episode: dict, index: int, seconds: float, speed: float) -> l
             0,
             episode["vocabulary"],
             episode["brief"],
-            rounds=1,
         )
         report["wrong"] = report["wrong"] + extra["wrong"]
         if extra.get("error"):
@@ -979,6 +1004,7 @@ def record_missing(api_keys: list[str], model: str) -> None:
     level, voices = episode["level"], episode["voices"]
     minimum = episode["minutes"] * 60
     bar = st.progress(len(audio) / len(parts), text="Recording…")
+    started = time.monotonic()
     try:
         with KeyPool(api_keys) as pool:
             for index in range(len(audio), len(parts)):
@@ -1008,6 +1034,8 @@ def record_missing(api_keys: list[str], model: str) -> None:
                 parts[-1], audio[-1] = longer, new_audio  # replace only after success
     finally:
         bar.empty()
+        timings = episode.setdefault("timings", {})
+        timings["audio"] = timings.get("audio", 0) + time.monotonic() - started
     st.session_state.setdefault("speeds", {})[level] = speaking_speed(parts, audio)
 
 
@@ -1097,6 +1125,14 @@ def show_episode() -> None:
     st.header(episode["title"])
     if episode.get("grammar_focus"):
         st.caption(f"Grammar focus: {episode['grammar_focus']}")
+    if episode.get("timings"):
+        st.caption(
+            "Time taken: "
+            + "  •  ".join(
+                f"{step} {int(seconds) // 60}:{int(seconds) % 60:02}"
+                for step, seconds in episode["timings"].items()
+            )
+        )
 
     if len(audio) < len(parts):
         st.warning(f"Audio is ready for {len(audio)} of {len(parts)} parts. Your script is saved.")
