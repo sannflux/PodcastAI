@@ -1,5 +1,6 @@
 """English Podcast Maker: two natural AI voices at your CEFR level and length."""
 
+import hmac
 import io
 import json
 import logging
@@ -1193,9 +1194,37 @@ def show_episode() -> None:
             st.text(line)
 
 
+def app_password() -> str:
+    try:
+        return str(st.secrets.get("APP_PASSWORD", ""))
+    except Exception:  # no secrets file
+        return ""
+
+
+def require_password() -> None:
+    """Stop here, before any data is loaded, until the password is typed."""
+    password = app_password()
+    if not password or st.session_state.get("unlocked"):
+        return
+    st.title("🎧 English Podcast Maker")
+    with st.form("login"):
+        typed = st.text_input("Password", type="password")
+        submitted = st.form_submit_button("Open", type="primary")
+    if submitted:
+        if hmac.compare_digest(typed.encode(), password.encode()):
+            st.session_state.unlocked = True
+            st.rerun()
+        time.sleep(2)  # slows down guessing
+        st.error("Wrong password.")
+    st.stop()
+
+
 def main() -> None:
     st.set_page_config(page_title="English Podcast Maker", page_icon="🎧")
+    require_password()
     st.title("🎧 English Podcast Maker")
+    if not app_password():
+        st.warning("No APP_PASSWORD in Secrets: anyone with the link can use this app.")
 
     api_keys = get_api_keys()
     st.caption(f"API keys loaded: {len(api_keys)}")
